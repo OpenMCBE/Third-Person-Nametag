@@ -88,6 +88,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID /*reserved*/) {
 #include <cstring>
 #include <sys/mman.h>
 
+#include <android/log.h>
 #include "pl/Gloss.h"
 #include "pl/Signature.h"
 
