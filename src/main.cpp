@@ -88,8 +88,12 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID /*reserved*/) {
 #include <cstring>
 #include <sys/mman.h>
 
+#include <android/log.h>
 #include "pl/Gloss.h"
 #include "pl/Signature.h"
+
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  "NoEntityNameTag", __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "NoEntityNameTag", __VA_ARGS__)
 
 static const char* NAMETAG_SIGNATURE =
         "? ? 40 F9 "
@@ -112,6 +116,52 @@ static constexpr size_t PATCH_OFFSET = 8;
 static const uint8_t PATCH_BYTES[4] = { 0x1F, 0x20, 0x03, 0xD5 };
 static const size_t  PATCH_SIZE     = sizeof(PATCH_BYTES);
 
+static uint8_t g_originalBytes[PATCH_SIZE] = {};
+static void*   g_patchTarget = nullptr;
+static bool    g_isPatched = false;
+
+static constexpr const char* MCPE_LIB = "libminecraftpe.so";
+
+static bool hookVtable(const char* cls, int slot, void** outOrig, void* hookFn) {
+    size_t rodataSize = 0;
+    uintptr_t rodata = GlossGetLibSection(MCPE_LIB, ".rodata", &rodataSize);
+    if (!rodata || !rodataSize) { LOGE("hookVtable: no .rodata for %s", cls); return false; }
+
+    auto scan = [](uintptr_t base, size_t sz, const void* pat, size_t plen) -> uintptr_t {
+        auto* m = (const uint8_t*)base; auto* p = (const uint8_t*)pat;
+        for (size_t i = 0; i+plen <= sz; ++i)
+            if (memcmp(m+i, p, plen) == 0) return base+i;
+        return 0;
+    };
+
+    uintptr_t zts = scan(rodata, rodataSize, cls, strlen(cls)+1);
+    if (!zts) { LOGE("hookVtable: ZTS not found for %s", cls); return false; }
+
+    size_t drrSize = 0;
+    uintptr_t drr = GlossGetLibSection(MCPE_LIB, ".data.rel.ro", &drrSize);
+    if (!drr || !drrSize) { LOGE("hookVtable: no .data.rel.ro for %s", cls); return false; }
+
+    uintptr_t zti = 0;
+    for (size_t i = 0; i+sizeof(uintptr_t) <= drrSize; i += sizeof(uintptr_t)) {
+        if (*reinterpret_cast<uintptr_t*>(drr+i) == zts) { zti = drr+i-sizeof(uintptr_t); break; }
+    }
+    if (!zti) { LOGE("hookVtable: ZTI not found for %s", cls); return false; }
+
+    uintptr_t vtbl = 0;
+    for (size_t i = 0; i+sizeof(uintptr_t) <= drrSize; i += sizeof(uintptr_t)) {
+        if (*reinterpret_cast<uintptr_t*>(drr+i) == zti) { vtbl = drr+i+sizeof(uintptr_t); break; }
+    }
+    if (!vtbl) { LOGE("hookVtable: VTable not found for %s", cls); return false; }
+
+    void** vt = reinterpret_cast<void**>(vtbl);
+    *outOrig = vt[slot];
+    Unprotect(vtbl + slot*sizeof(void*), sizeof(void*));
+    vt[slot] = hookFn;
+    __builtin___clear_cache((char*)(vtbl+slot*sizeof(void*)), (char*)(vtbl+(slot+1)*sizeof(void*)));
+    LOGI("hooked %s slot[%d]", cls, slot);
+    return true;
+}
+
 static bool PatchMemory(void* addr, const void* data, size_t size) {
     uintptr_t page_start = (uintptr_t)addr & ~(4095UL);
     size_t    page_size  = ((uintptr_t)addr + size - page_start + 4095) & ~(4095UL);
@@ -133,14 +183,53 @@ static bool PatchNametag() {
         return false;
     }
 
-    void* patch_target = reinterpret_cast<void*>(addr + PATCH_OFFSET);
-    return PatchMemory(patch_target, PATCH_BYTES, PATCH_SIZE);
+    g_patchTarget = reinterpret_cast<void*>(addr + PATCH_OFFSET);
+
+    memcpy(g_originalBytes, g_patchTarget, PATCH_SIZE);
+
+    if (PatchMemory(g_patchTarget, PATCH_BYTES, PATCH_SIZE)) {
+        g_isPatched = true;
+        return true;
+    }
+
+    return false;
+}
+
+static bool UnpatchNametag() {
+    if (!g_patchTarget || !g_isPatched) return false;
+
+    if (PatchMemory(g_patchTarget, g_originalBytes, PATCH_SIZE)) {
+        g_isPatched = false;
+        return true;
+    }
+
+    return false;
+}
+
+
+static void* g_VanillaCameraAPI_getPlayerViewPerspectiveOption_orig = nullptr;
+using VanillaCameraAPI_getPlayerViewPerspectiveOption_t = int (*)(void*);
+
+static int VanillaCameraAPI_getPlayerViewPerspectiveOption_hook(void* thisPtr) {
+    int value = ((VanillaCameraAPI_getPlayerViewPerspectiveOption_t)g_VanillaCameraAPI_getPlayerViewPerspectiveOption_orig)(thisPtr);
+    if(value != 0 && !g_isPatched) PatchNametag();
+    if(value == 0 && g_isPatched) UnpatchNametag();
+    
+    return value;
 }
 
 __attribute__((constructor))
 void ThirdPersonNametag_Init() {
     GlossInit(true);
-    PatchNametag();
+    
+    hookVtable("16VanillaCameraAPI",7,&g_VanillaCameraAPI_getPlayerViewPerspectiveOption_orig,(void*)VanillaCameraAPI_getPlayerViewPerspectiveOption_hook);
+    
+    if(!g_isPatched) PatchNametag();
+}
+
+__attribute__((destructor))
+void ThirdPersonNametag_Shutdown() {
+    if(g_isPatched) UnpatchNametag();
 }
 
 #endif
